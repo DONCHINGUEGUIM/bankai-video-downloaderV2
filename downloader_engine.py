@@ -24,6 +24,38 @@ def _get_ffmpeg_path():
     return shutil.which("ffmpeg")
 
 
+def _get_deno_path():
+    """Absolute path to a deno binary (bundled first, then PATH).
+
+    yt-dlp's preferred JS runtime, and the only one a stock Windows machine
+    has — Node is not installed there. Without a JS engine the YouTube
+    signature challenge cannot be solved, which surfaces as "The page needs
+    to be reloaded." on every video.
+    """
+    if getattr(sys, 'frozen', False):
+        name = "deno.exe" if sys.platform == "win32" else "deno"
+        bundled = os.path.join(sys._MEIPASS, name)
+        if os.path.exists(bundled):
+            return bundled
+    return shutil.which("deno")
+
+
+def _js_runtime_opts():
+    """yt-dlp opts enabling whatever JS engines this machine actually has.
+
+    deno wins when present (the frozen build bundles it); node is the
+    developer fallback. Returns {} when neither exists so yt-dlp keeps its
+    own default instead of being handed an empty runtime map.
+    """
+    runtimes = {}
+    deno = _get_deno_path()
+    if deno:
+        runtimes["deno"] = {"path": deno}
+    if shutil.which("node"):
+        runtimes["node"] = {}
+    return {"js_runtimes": runtimes} if runtimes else {}
+
+
 def _clean_url(url):
     if "&pp=" in url:
         url = url.split("&pp=")[0]
@@ -268,7 +300,7 @@ class DownloaderEngine:
             "noplaylist": True,
             "skip_download": True,
             "extract_flat": False,
-            "js_runtimes": {"node": {}},
+            **_js_runtime_opts(),
             "remote_components": {"ejs:github"},
         }
         if _has_firefox_cookies():
@@ -333,7 +365,7 @@ class DownloaderEngine:
             "geo_bypass": True,
             "noplaylist": True,
             "skip_download": True,
-            "js_runtimes": {"node": {}},
+            **_js_runtime_opts(),
             "remote_components": {"ejs:github"},
         }
         if _has_firefox_cookies():
@@ -404,7 +436,7 @@ class DownloaderEngine:
             # Must match get_info(): without node + EJS the n-signature
             # challenge fails and YouTube rejects with
             # "The page needs to be reloaded."
-            "js_runtimes": {"node": {}},
+            **_js_runtime_opts(),
             "remote_components": {"ejs:github"},
             "progress_hooks": [progress_hook],
             "outtmpl": os.path.join(target_dir, "%(title)s.%(ext)s"),
@@ -493,7 +525,7 @@ class DownloaderEngine:
             # watch?v=…&list=… to the single video and we'd see no entries.
             "noplaylist": False,
             "playlistend": MAX_PLAYLIST_ITEMS,
-            "js_runtimes": {"node": {}},
+            **_js_runtime_opts(),
             "remote_components": {"ejs:github"},
         }
         if _has_firefox_cookies():
@@ -558,7 +590,7 @@ class DownloaderEngine:
             "noplaylist": True,
             "skip_download": True,
             "extract_flat": False,
-            "js_runtimes": {"node": {}},
+            **_js_runtime_opts(),
             "remote_components": {"ejs:github"},
             "format": fmt,
         }

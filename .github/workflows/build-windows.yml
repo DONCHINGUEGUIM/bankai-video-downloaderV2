@@ -42,6 +42,20 @@ jobs:
           Copy-Item $exe.FullName ./ffmpeg.exe
           Write-Host "ffmpeg ready: $($exe.FullName)"
 
+      # deno.exe is the JS runtime yt-dlp uses to solve YouTube's signature
+      # challenge. Without it the solver cannot run on a machine that has no
+      # Node installed — every video then fails with "The page needs to be
+      # reloaded." Bundling it makes the exe self-sufficient.
+      - name: Download deno (JS runtime for YouTube challenges)
+        shell: pwsh
+        run: |
+          $url = "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip"
+          Invoke-WebRequest -Uri $url -OutFile deno.zip
+          Expand-Archive deno.zip -DestinationPath deno-extract -Force
+          $exe = Get-ChildItem deno-extract -Recurse -Filter deno.exe | Select-Object -First 1
+          Copy-Item $exe.FullName ./deno.exe
+          Write-Host "deno ready: $($exe.FullName)"
+
       # Pillow is already a dependency; sizes cover taskbar + file-association use
       - name: Convert icon.png to icon.ico
         shell: bash
@@ -51,8 +65,9 @@ jobs:
 
       - name: Build with PyInstaller (onedir, windowed)
         # --add-data icon.png so the runtime window icon (app.py loads it
-        # next to __file__) resolves inside the frozen _internal/ folder
-        run: pyinstaller --onedir --windowed --icon=icon.ico --name "BanKaiDownloader" --add-binary "ffmpeg.exe;." --add-data "icon.png;." app.py
+        # next to __file__) resolves inside the frozen _internal/ folder;
+        # deno.exe rides along for the same reason ffmpeg.exe does.
+        run: pyinstaller --onedir --windowed --icon=icon.ico --name "BanKaiDownloader" --add-binary "ffmpeg.exe;." --add-binary "deno.exe;." --add-data "icon.png;." app.py
 
       # Zip so the artifact downloads as one file; folder inside means
       # the user extracts once and runs BanKaiDownloader\BanKaiDownloader.exe

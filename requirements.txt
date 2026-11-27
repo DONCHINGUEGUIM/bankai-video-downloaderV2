@@ -1,5 +1,8 @@
 customtkinter
 Pillow
 requests
-yt-dlp
+# Floor, not a pin: YouTube breaks older extractors within weeks, and the
+# 2026.08 build could not solve the signature challenge under Node 26
+# ("The page needs to be reloaded."). CI still installs the newest release.
+yt-dlp>=2026.11.23
 pyinstaller
