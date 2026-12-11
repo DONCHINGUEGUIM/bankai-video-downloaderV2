@@ -1,6 +1,6 @@
 import customtkinter as ctk
 import tkinter as tk
-from tkinter import messagebox, filedialog
+from tkinter import messagebox
 from PIL import Image, ImageDraw, ImageTk
 import threading
 import requests
@@ -196,6 +196,67 @@ def _pretty_path(path):
     return path
 
 
+# ─── Remembered folders (the picker's "Recent" row) ──────────────
+# How many previously used folders the picker keeps. Six fits the card in
+# two rows of chips; more would push the browser list off small screens.
+RECENT_LIMIT = 6
+
+
+def _short_path(path, limit=32):
+    """Home-relative path trimmed to fit a chip, keeping the tail.
+
+    The tail identifies a folder ("…/Videos/2026"); the head is the same
+    "/home/<user>" prefix on every path, so it is what gets dropped first.
+    """
+    pretty = _pretty_path(path)
+    if len(pretty) <= limit:
+        return pretty
+    return "…" + pretty[-(limit - 1):]
+
+
+def _load_recent_folders():
+    """Folders the user picked before, newest first (existing ones only).
+
+    The saved download folder comes first even if it was never picked through
+    the UI — otherwise "Recent" would be empty on every install that predates
+    the folder picker. Stale paths (unplugged drive, deleted folder) are
+    dropped rather than offered as a broken choice.
+    """
+    candidates = []
+    try:
+        with open(SETTINGS_FILE) as f:
+            data = json.load(f)
+        candidates.append(data.get("download_folder") or "")
+        candidates.extend(data.get("recent_folders") or [])
+    except Exception:
+        pass  # no settings yet, or unreadable → simply no history
+
+    recent = []
+    for path in candidates:
+        if (isinstance(path, str) and path and path not in recent
+                and os.path.isdir(path)):
+            recent.append(path)
+    return recent[:RECENT_LIMIT]
+
+
+def _remember_folder(path):
+    """Push `path` to the front of the recent-folders list and persist it."""
+    recent = [path] + [p for p in _load_recent_folders() if p != path]
+    data = {}
+    try:
+        with open(SETTINGS_FILE) as f:
+            data = json.load(f)
+    except Exception:
+        data = {}
+    data["recent_folders"] = recent[:RECENT_LIMIT]
+    try:
+        os.makedirs(HISTORY_DIR, exist_ok=True)
+        with open(SETTINGS_FILE, "w") as f:
+            json.dump(data, f, indent=2)
+    except Exception:
+        pass  # a read-only config dir must never break a download
+
+
 # ─── Theme ────────────────────────────────────────────────────────
 class Theme:
     bg = "#06060E"
@@ -286,7 +347,13 @@ class DownloadTab(ctk.CTkFrame):
         self._entries = None  # cached playlist entries (None = not loaded yet)
         self._size_cache = {}  # (url, format) -> bytes, filled by the picker
         self._size_token = None  # abandons a superseded size probe
-        self._sub_map = {"None": None}  # subtitle menu label -> language code
+        # Subtitle selection: the languages this card offers, which ones are
+        # ticked, and whether the .srt files stay next to the video.
+        self._sub_langs = []        # [{code, name, auto}] for the current card
+        self._sub_playlist = False  # True → offer "all available per video"
+        self._sub_picked = set()    # ticked language codes
+        self._sub_all = False       # "all available" ticked instead
+        self._keep_srt = True       # keep the .srt beside the video
         self._cancel_evt = threading.Event()  # set by the Cancel button
         self._thumb = None   # CTkImage currently shown (keeps PIL alive for GC)
         self._pil_thumb = None  # original PIL image, kept for re-fits on resize
@@ -557,18 +624,18 @@ class DownloadTab(ctk.CTkFrame):
             text_color=Theme.muted
         ).grid(row=0, column=0, sticky="w")
 
-        self.sub_menu = ctk.CTkOptionMenu(
-            sub_row, values=["None"], width=220, height=32,
-            fg_color=Theme.glass, button_color=Theme.cyan,
-            button_hover_color=Theme.purple,
-            dropdown_fg_color=Theme.card,
-            dropdown_hover_color=Theme.glass,
+        # A button, not a menu: the user can attach several languages at once,
+        # so the choice needs checkboxes (see _build_subtitle_picker). The
+        # button just summarises it: "None", "English (en)", "English + 2".
+        self.sub_btn = ctk.CTkButton(
+            sub_row, text="None", width=220, height=32,
+            fg_color=Theme.glass, hover_color=Theme.purple,
             text_color=Theme.text, corner_radius=8,
             font=ctk.CTkFont(size=11),
-            command=self._on_subtitle_pick
+            command=self._open_subtitles
         )
-        self.sub_menu.grid(row=0, column=1, padx=(12, 0), sticky="w")
-        self.sub_menu.configure(state="disabled")
+        self.sub_btn.grid(row=0, column=1, padx=(12, 0), sticky="w")
+        self.sub_btn.configure(state="disabled")
 
         # Says what the choice actually does to the downloaded file
         self.sub_hint = ctk.CTkLabel(
@@ -708,13 +775,259 @@ class DownloadTab(ctk.CTkFrame):
         self.folder_lbl.configure(text=_pretty_path(path))
 
     def _pick_folder(self):
-        """Open the native folder picker and apply it app-wide (all tabs)."""
-        chosen = filedialog.askdirectory(
-            title="Choose download folder",
-            initialdir=self.app.download_folder
+        """Open the themed folder picker (an overlay, not a native dialog).
+
+        filedialog.askdirectory is a grey Win32/GTK window: it ignores this
+        app's cyan/purple glass theme and cannot show where the user saved
+        things before. This card does both.
+        """
+        self.app._show_overlay(self._build_folder_picker)
+
+    def _build_folder_picker(self, parent):
+        """Overlay card: quick places, recent folders, path bar, browser.
+
+        Navigation model: click a folder to enter it, "↑ .." to go back,
+        type/paste a path for anything unreachable that way, then confirm
+        with "Save here". The folder is shared, so it applies to every tab.
+        """
+        # Folders deeper than this are truncated: a CTkButton costs a few ms
+        # to build, so a 3000-entry folder would freeze the overlay on open.
+        MAX_FOLDERS = 150
+
+        # Fit the window: the list shrinks on a short window instead of
+        # running past the card's footer.
+        avail_w = parent.winfo_width() if parent.winfo_width() > 1 else 760
+        avail_h = parent.winfo_height() if parent.winfo_height() > 1 else 700
+        card_w = max(360, min(600, avail_w - 48))
+        list_h = max(110, min(190, avail_h - 430))
+        # Three pills per line when there is room, two on a narrow window —
+        # three columns have a ~470px floor, which would overflow a tile.
+        cols = 3 if card_w >= 470 else 2
+
+        card = ctk.CTkFrame(parent, fg_color=Theme.surface, corner_radius=14,
+                            border_width=1, border_color=Theme.border)
+        card.grid_columnconfigure(0, weight=1)
+
+        ctk.CTkFrame(card, height=3, fg_color=Theme.cyan, corner_radius=0,
+                     border_width=0).grid(row=0, column=0, sticky="ew")
+
+        # ── Heading ──
+        head = ctk.CTkFrame(card, fg_color="transparent")
+        head.grid(row=1, column=0, padx=24, pady=(16, 0), sticky="ew")
+        ctk.CTkLabel(
+            head, text="Save downloads to",
+            font=ctk.CTkFont(size=15, weight="bold"), text_color=Theme.text
+        ).grid(row=0, column=0, sticky="w")
+        ctk.CTkLabel(
+            head, text="Pick a folder — every tab saves here",
+            font=ctk.CTkFont(size=10), text_color=Theme.muted
+        ).grid(row=1, column=0, sticky="w", pady=(2, 0))
+
+        # Where the browser currently is; the footer confirms this path
+        state = {"dir": self.app.download_folder}
+
+        def chip(frame, text, path, row, column):
+            """A pill that jumps straight to one folder."""
+            ctk.CTkButton(
+                frame, text=text, height=26,
+                fg_color=Theme.glass, hover_color=Theme.purple,
+                text_color=Theme.text, corner_radius=8,
+                font=ctk.CTkFont(size=10),
+                command=lambda p=path: render(p),
+            ).grid(row=row, column=column, sticky="ew", padx=(0, 6), pady=2)
+
+        def section(row, title, entries):
+            """Chips under a small caps heading (3 per line, wrapping)."""
+            if not entries:
+                return row
+            ctk.CTkLabel(
+                card, text=title,
+                font=ctk.CTkFont(size=9, weight="bold"),
+                text_color=Theme.purple
+            ).grid(row=row, column=0, padx=24, pady=(14, 0), sticky="w")
+            frame = ctk.CTkFrame(card, fg_color="transparent")
+            frame.grid(row=row + 1, column=0, padx=24, pady=(4, 0), sticky="ew")
+            for i, (label, path) in enumerate(entries):
+                chip(frame, label, path, i // cols, i % cols)
+                # Equal columns: the pills line up instead of marching in
+                # ragged rows of different widths.
+                frame.grid_columnconfigure(i % cols, weight=1)
+            return row + 2
+
+        # ── Quick places: always offered, so a first run is never blank ──
+        places = []
+        for name, suffix in (("Home", ""), ("Downloads", "Downloads"),
+                             ("Videos", "Videos"), ("Desktop", "Desktop"),
+                             ("Documents", "Documents")):
+            path = os.path.expanduser("~" + ("/" + suffix if suffix else ""))
+            if os.path.isdir(path):
+                places.append((name, path))
+        if sys.platform == "win32":
+            # Up-navigation stops at the current drive, so other drives need
+            # their own entry point.
+            import string
+            for letter in string.ascii_uppercase:
+                root = f"{letter}:\\"
+                if os.path.exists(root):
+                    places.append((f"{letter}:", root))
+        else:
+            places.append(("Root", os.path.abspath(os.sep)))
+
+        row = section(2, "PLACES", places)
+
+        # ── Recent: the folders this user picked some time ago ──
+        recents = [( _short_path(p), p) for p in _load_recent_folders()]
+        row = section(row, "RECENT", recents)
+
+        # ── Path bar: type/paste anything the browser cannot reach ──
+        bar = ctk.CTkFrame(card, fg_color="transparent")
+        bar.grid(row=row, column=0, padx=24, pady=(14, 0), sticky="ew")
+        bar.grid_columnconfigure(1, weight=1)
+
+        ctk.CTkLabel(
+            bar, text="PATH", font=ctk.CTkFont(size=9, weight="bold"),
+            text_color=Theme.muted
+        ).grid(row=0, column=0, padx=(0, 10))
+
+        path_var = tk.StringVar(value=self.app.download_folder)
+        entry = ctk.CTkEntry(
+            bar, textvariable=path_var, height=32, width=card_w - 200,
+            fg_color=Theme.glass, border_width=1, border_color=Theme.border,
+            text_color=Theme.text, corner_radius=8,
+            font=ctk.CTkFont(size=11)
         )
-        if chosen:  # empty string = user cancelled
-            self.app.set_download_folder(chosen)
+        entry.grid(row=0, column=1, sticky="ew")
+        entry.bind("<Return>", lambda _e: render(path_var.get()))
+
+        ctk.CTkButton(
+            bar, text="Go", width=48, height=32,
+            fg_color=Theme.glass, hover_color=Theme.cyan,
+            text_color=Theme.text, corner_radius=8,
+            font=ctk.CTkFont(size=11),
+            command=lambda: render(path_var.get())
+        ).grid(row=0, column=2, padx=(6, 0))
+
+        # ── Browsable list of sub-folders ──
+        box = ctk.CTkScrollableFrame(card, width=card_w - 48, height=list_h,
+                                     fg_color=Theme.glass, corner_radius=10)
+        box.grid(row=row + 1, column=0, padx=24, pady=(10, 0), sticky="ew")
+        box.grid_columnconfigure(0, weight=1)
+
+        status = ctk.CTkLabel(card, text="", font=ctk.CTkFont(size=9),
+                              text_color=Theme.muted, anchor="w")
+        status.grid(row=row + 2, column=0, padx=24, pady=(6, 0), sticky="ew")
+
+        def folder_row(index, label, path, muted=False, huge=False):
+            """One clickable line in the browser list."""
+            ctk.CTkButton(
+                box, text=label, anchor="w", height=26,
+                fg_color="transparent",
+                hover_color=Theme.pink if huge else Theme.glass,
+                text_color=Theme.muted if muted else Theme.text,
+                corner_radius=6, font=ctk.CTkFont(size=11),
+                command=lambda: render(path)
+            ).grid(row=index, column=0, sticky="ew", padx=2, pady=1)
+
+        def render(path):
+            """Enter `path`: list its sub-folders, or explain the failure."""
+            raw = os.path.expanduser(os.path.expandvars((path or "").strip()))
+            if not raw or not os.path.isdir(raw):
+                status.configure(
+                    text="\u26a0  That is not an existing folder — check the path",
+                    text_color=Theme.pink)
+                return
+            current = os.path.abspath(raw)
+            state["dir"] = current
+            path_var.set(current)
+
+            for child in box.winfo_children():
+                child.destroy()
+
+            try:
+                # Dot-folders first out: .git, .cache and friends are noise
+                # in a "where do I save videos" list.
+                names = sorted(
+                    (name for name in os.listdir(current)
+                     if not name.startswith(".")
+                     and os.path.isdir(os.path.join(current, name))),
+                    key=str.lower)
+            except PermissionError:
+                status.configure(text="\u26a0  No permission to read this folder",
+                                 text_color=Theme.pink)
+                return
+            except OSError as exc:
+                status.configure(text=f"\u26a0  {exc}", text_color=Theme.pink)
+                return
+
+            index = 0
+            parent_dir = os.path.dirname(current)
+            if parent_dir and parent_dir != current:
+                folder_row(index, "\u2191  ..", parent_dir, muted=True)
+                index += 1
+
+            for name in names[:MAX_FOLDERS]:
+                folder_row(index, "\u25b8  " + name,
+                           os.path.join(current, name))
+                index += 1
+
+            if not names:
+                ctk.CTkLabel(box, text="No sub-folders — save here as it is",
+                             font=ctk.CTkFont(size=10),
+                             text_color=Theme.muted).grid(row=index, column=0,
+                                                          pady=10)
+            elif len(names) > MAX_FOLDERS:
+                ctk.CTkLabel(
+                    box, text=f"\u2026 {len(names) - MAX_FOLDERS} more not shown",
+                    font=ctk.CTkFont(size=9), text_color=Theme.muted
+                ).grid(row=index, column=0, pady=6, sticky="w")
+
+            count = len(names)
+            status.configure(
+                text=f"{count} folder{'' if count == 1 else 's'} \u00b7 "
+                     f"choose one to open it",
+                text_color=Theme.muted)
+
+        # ── Footer ──
+        foot = ctk.CTkFrame(card, fg_color="transparent")
+        foot.grid(row=row + 3, column=0, padx=24, pady=(12, 18), sticky="ew")
+        foot.grid_columnconfigure(0, weight=1)
+
+        def apply():
+            self.app.set_download_folder(state["dir"])
+            self.app._close_overlay()
+
+        ctk.CTkButton(
+            foot, text="Cancel", width=90, height=32,
+            fg_color="transparent", hover_color=Theme.glass,
+            text_color=Theme.muted, corner_radius=8,
+            font=ctk.CTkFont(size=11),
+            command=self.app._close_overlay
+        ).grid(row=0, column=1, padx=(0, 8))
+
+        ctk.CTkButton(
+            foot, text="Save here", width=120, height=32,
+            fg_color=Theme.cyan, hover_color=Theme.purple,
+            text_color="#000000", corner_radius=8,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            command=apply
+        ).grid(row=0, column=2)
+
+        def fit(_event=None):
+            """Keep the list inside the window when it is resized."""
+            aw, ah = parent.winfo_width(), parent.winfo_height()
+            if aw < 2 or ah < 2:
+                return
+            box.configure(width=max(300, min(600, aw - 48) - 48),
+                          height=max(110, min(190, ah - 430)))
+
+        parent.bind("<Configure>", fit, add="+")
+
+        # First paint + keyboard: the path bar is focused and selected, so a
+        # pasted path immediately replaces the old one.
+        render(state["dir"])
+        self.after(60, lambda: (entry.focus_set(), entry.select_range(0, "end")))
+
+        return card
 
     def _show_content(self):
         self.empty.place_forget()
@@ -767,9 +1080,10 @@ class DownloadTab(ctk.CTkFrame):
         self.btn_dl.configure(state="normal", text=self._scope_label())
         self.btn_select.configure(state="normal")
         self.chk_playlist.configure(state="normal")
-        # Only re-enable the caption menu when the card actually has choices
-        self.sub_menu.configure(state="normal" if len(self._sub_map) > 1
-                                else "disabled")
+        # Only re-enable the caption picker when the card has choices
+        self.sub_btn.configure(
+            state="normal" if (self._sub_langs or self._sub_playlist)
+            else "disabled")
         self.btn_cancel.grid_remove()
         self._hide_progress()
 
@@ -829,7 +1143,7 @@ class DownloadTab(ctk.CTkFrame):
         self.chk_playlist.grid_remove()
         self.btn_select.grid_remove()
         self.q_menu.set("Select")
-        self._set_subtitle_menu([])  # nothing analysed → no caption choices
+        self._set_subtitle_langs([])  # nothing analysed → no choices
         self._hide_content()
         self._idle()
         self.url_input.focus()
@@ -883,7 +1197,7 @@ class DownloadTab(ctk.CTkFrame):
 
         self._sync_playlist_checkbox(info)
         # Caption languages this video really offers (manual + auto)
-        self._set_subtitle_menu(info.get("subtitle_langs") or [])
+        self._set_subtitle_langs(info.get("subtitle_langs") or [])
 
         thumb = info.get("thumbnail")
         if thumb:
@@ -963,65 +1277,84 @@ class DownloadTab(ctk.CTkFrame):
             self.playlist_selection = None
             self._entries = None
             self.btn_select.grid_remove()
-            self._set_subtitle_menu(
+            self._set_subtitle_langs(
                 (self.info or {}).get("subtitle_langs") or [])
         self.btn_dl.configure(text=self._scope_label())
 
     # ─── Subtitles ───────────────────────────────────────────────
 
-    def _set_subtitle_menu(self, langs):
-        """Fill the SUBTITLES menu with the captions a video actually has.
+    @staticmethod
+    def _sub_label(lang):
+        """Label for one caption track.
 
-        "None" is always first, so the default stays "no subtitles" and
-        nothing changes for anyone who never touches this. Auto-generated
-        tracks are labelled, because YouTube's speech recognition is a very
+        "English (en)", but "Chinese (Simplified) · zh-Hans" — a name that
+        already carries a qualifier does not get a second bracket. Auto
+        tracks are marked because YouTube's speech recognition is a very
         different product from a hand-written subtitle.
         """
-        self._sub_map = {"None": None}
-        values = ["None"]
-        for lang in langs:
-            # "English (en)", but "Chinese (Simplified) · zh-Hans" — a name
-            # that already carries a qualifier does not get a second bracket.
-            if lang["name"].endswith(")"):
-                label = f"{lang['name']} \u00b7 {lang['code']}"
-            else:
-                label = f"{lang['name']} ({lang['code']})"
-            if lang.get("auto"):
-                label += "  \u2013 auto"
-            self._sub_map[label] = lang["code"]
-            values.append(label)
-        if langs:
-            self._sub_map["All available"] = "all"
-            values.append("All available")
-        self.sub_menu.configure(values=values,
-                                state="normal" if langs else "disabled")
-        self.sub_menu.set("None")
-        self._on_subtitle_pick()
+        name, code = lang["name"], lang["code"]
+        if name.endswith(")"):
+            label = f"{name} \u00b7 {code}"
+        else:
+            label = f"{name} ({code})"
+        return label + ("  \u2013 auto" if lang.get("auto") else "")
+
+    def _set_subtitle_langs(self, langs, playlist=False):
+        """Reset the subtitle choice for a freshly analysed card.
+
+        Nothing is pre-ticked, so "no subtitles" stays the default and a user
+        who never opens this gets exactly the old behaviour.
+        """
+        self._sub_langs = list(langs)
+        self._sub_playlist = playlist
+        self._sub_picked = set()
+        self._sub_all = False
+        self._keep_srt = True
+        self.sub_btn.configure(
+            state="normal" if (langs or playlist) else "disabled")
+        self._refresh_subtitle_ui()
 
     def _set_playlist_subtitles(self):
-        """Common languages + "All available" for playlist downloads.
+        """Common languages (+ per-video "all") for playlist downloads.
 
         A flat playlist analysis carries no caption metadata, so nothing can
         be listed per video; yt-dlp simply skips the entries that do not have
         the chosen language.
         """
-        self._set_subtitle_menu([
+        self._set_subtitle_langs([
             {"code": code, "name": _lang_name(code), "auto": False}
             for code in COMMON_SUBTITLE_LANGS
-        ])
+        ], playlist=True)
 
     def _chosen_subs(self):
         """Caption codes for the next download ([] = none)."""
-        code = self._sub_map.get(self.sub_menu.get())
-        return [code] if code else []
+        if self._sub_all:
+            return ["all"]
+        # Card order, not set order, so the summary names the first tick
+        return [lang["code"] for lang in self._sub_langs
+                if lang["code"] in self._sub_picked]
 
-    def _on_subtitle_pick(self, _value=None):
-        """Selection changed → update the hint that explains the result."""
+    def _subtitle_summary(self):
+        """Button text: what the current selection amounts to."""
+        subs = self._chosen_subs()
+        if not subs:
+            return "None"
+        if subs == ["all"]:
+            return "All available"
+        labels = {lang["code"]: self._sub_label(lang)
+                  for lang in self._sub_langs}
+        first = labels.get(subs[0], subs[0])
+        if len(subs) == 1:
+            return first
+        return f"{first} + {len(subs) - 1} more"
+
+    def _refresh_subtitle_ui(self):
+        self.sub_btn.configure(text=self._subtitle_summary())
         self.sub_hint.configure(text=self._subtitle_hint())
 
     def _on_quality_pick(self, _value=None):
         """Quality changed → MP3 changes what subtitles can do."""
-        self._on_subtitle_pick()
+        self._refresh_subtitle_ui()
 
     def _subtitle_hint(self):
         """One line saying where the subtitles end up."""
@@ -1029,7 +1362,134 @@ class DownloadTab(ctk.CTkFrame):
             return ""
         if self.q_menu.get() == "Audio Only (MP3)":
             return ".srt files next to the MP3"
-        return "embedded in the video + .srt kept"
+        if self._keep_srt:
+            return "embedded in the video + .srt kept"
+        return "embedded in the video"
+
+    def _open_subtitles(self):
+        """Open the checkbox picker for caption languages."""
+        if not self._sub_langs and not self._sub_playlist:
+            return
+        self.app._show_overlay(self._build_subtitle_picker)
+
+    def _build_subtitle_picker(self, parent):
+        """Checkbox list of caption languages + the "keep .srt" switch.
+
+        Multi-select on purpose: a video can carry several tracks, and the
+        user may want English and French in the same file. Playlist cards
+        also get "All available", which resolves per video at download time
+        because a flat analysis knows nothing about each entry's captions.
+        """
+        card = ctk.CTkFrame(parent, fg_color=Theme.surface, corner_radius=14,
+                            border_width=1, border_color=Theme.border)
+        card.grid_columnconfigure(0, weight=1)
+
+        ctk.CTkFrame(card, height=3, fg_color=Theme.cyan, corner_radius=0,
+                     border_width=0).grid(row=0, column=0, sticky="ew")
+
+        ctk.CTkLabel(
+            card, text="Select subtitles",
+            font=ctk.CTkFont(size=15, weight="bold"), text_color=Theme.text
+        ).grid(row=1, column=0, padx=24, pady=(18, 0), sticky="w")
+
+        ctk.CTkLabel(
+            card, text="Tick as many as you want — they are embedded together",
+            font=ctk.CTkFont(size=10), text_color=Theme.muted
+        ).grid(row=2, column=0, padx=24, pady=(2, 0), sticky="w")
+
+        # Scrolling list: a video can offer dozens of caption languages
+        box = ctk.CTkScrollableFrame(card, width=420, height=250,
+                                     fg_color=Theme.glass, corner_radius=10)
+        box.grid(row=3, column=0, padx=24, pady=(12, 0), sticky="ew")
+        box.grid_columnconfigure(0, weight=1)
+
+        picked = {}   # code -> BooleanVar
+        boxes = []    # language checkboxes (disabled while "all" is on)
+        row = 0
+        for lang in self._sub_langs:
+            var = tk.BooleanVar(value=lang["code"] in self._sub_picked)
+            cb = ctk.CTkCheckBox(
+                box, text=self._sub_label(lang), variable=var,
+                font=ctk.CTkFont(size=11), text_color=Theme.text,
+                fg_color=Theme.cyan, hover_color=Theme.purple,
+                border_width=1, border_color=Theme.border,
+                checkbox_width=16, checkbox_height=16, corner_radius=4,
+            )
+            cb.grid(row=row, column=0, sticky="w", padx=4, pady=2)
+            picked[lang["code"]] = var
+            boxes.append(cb)
+            row += 1
+
+        all_var = tk.BooleanVar(value=self._sub_all)
+        if self._sub_playlist:
+            def sync_all():
+                """'All available' replaces the individual ticks."""
+                state = "disabled" if all_var.get() else "normal"
+                for cb in boxes:
+                    cb.configure(state=state)
+
+            ctk.CTkCheckBox(
+                box, text="All available (each video's own tracks)",
+                variable=all_var, command=sync_all,
+                font=ctk.CTkFont(size=11), text_color=Theme.text,
+                fg_color=Theme.cyan, hover_color=Theme.purple,
+                border_width=1, border_color=Theme.border,
+                checkbox_width=16, checkbox_height=16, corner_radius=4,
+            ).grid(row=row, column=0, sticky="w", padx=4, pady=(8, 2))
+            sync_all()
+
+        # ── keep the .srt files? ──
+        audio_only = self.q_menu.get() == "Audio Only (MP3)"
+        keep_var = tk.BooleanVar(value=self._keep_srt)
+        keep_cb = ctk.CTkCheckBox(
+            card, text="Keep the .srt files next to the video",
+            variable=keep_var,
+            font=ctk.CTkFont(size=11), text_color=Theme.text,
+            fg_color=Theme.cyan, hover_color=Theme.purple,
+            border_width=1, border_color=Theme.border,
+            checkbox_width=16, checkbox_height=16, corner_radius=4,
+        )
+        keep_cb.grid(row=4, column=0, padx=24, pady=(14, 0), sticky="w")
+        if audio_only:
+            # No video stream to embed into: the .srt IS the subtitle
+            keep_cb.configure(state="disabled")
+            note = "MP3 keeps the .srt — there is nothing to embed it in"
+        else:
+            note = "Unchecked: subtitles live inside the video only"
+        ctk.CTkLabel(
+            card, text=note, font=ctk.CTkFont(size=9), text_color=Theme.muted
+        ).grid(row=5, column=0, padx=24, pady=(2, 0), sticky="w")
+
+        foot = ctk.CTkFrame(card, fg_color="transparent")
+        foot.grid(row=6, column=0, padx=24, pady=(14, 18), sticky="ew")
+        foot.grid_columnconfigure(0, weight=1)
+
+        def apply():
+            self._sub_all = all_var.get()
+            self._sub_picked = (set() if self._sub_all
+                                else {c for c, v in picked.items() if v.get()})
+            # MP3 always keeps the .srt — it is the only subtitle artifact
+            self._keep_srt = bool(keep_var.get()) or audio_only
+            self.app._close_overlay()
+            self._refresh_subtitle_ui()
+
+        ctk.CTkButton(
+            foot, text="Cancel", width=90, height=32,
+            fg_color="transparent", hover_color=Theme.glass,
+            text_color=Theme.muted, corner_radius=8,
+            font=ctk.CTkFont(size=11),
+            command=self.app._close_overlay
+        ).grid(row=0, column=1, padx=(0, 8))
+
+        ctk.CTkButton(
+            foot, text="Apply", width=110, height=32,
+            fg_color=Theme.cyan, hover_color=Theme.purple,
+            text_color="#000000", corner_radius=8,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            command=apply
+        ).grid(row=0, column=2)
+
+        return card
 
     # ─── Playlist selector ───────────────────────────────────────
 
@@ -1356,17 +1816,18 @@ class DownloadTab(ctk.CTkFrame):
         self.btn_dl.configure(state="disabled", text="...")
         self.btn_select.configure(state="disabled")
         self.chk_playlist.configure(state="disabled")
-        self.sub_menu.configure(state="disabled")
+        self.sub_btn.configure(state="disabled")
         self.btn_cancel.configure(state="normal", text="Cancel")
         self.btn_cancel.grid()
         self._show_progress()
         self.prog.set(0)
         self.prog_txt.configure(text="starting ...")
         subs = self._chosen_subs()
+        keep_srt = self._keep_srt
         if self._playlist_mode():
-            _thread(lambda: self._run_playlist(fmt, q, only, subs))
+            _thread(lambda: self._run_playlist(fmt, q, only, subs, keep_srt))
         else:
-            _thread(lambda: self._run_dl(fmt, q, subs))
+            _thread(lambda: self._run_dl(fmt, q, subs, keep_srt))
 
     def _cancel_download(self):
         """Ask the worker to stop — it aborts the transfer in flight."""
@@ -1389,7 +1850,7 @@ class DownloadTab(ctk.CTkFrame):
                     f"best[height<={height}]")
         return "bestvideo+bestaudio/best"
 
-    def _run_dl(self, fmt, label, subs=None):
+    def _run_dl(self, fmt, label, subs=None, keep_srt=True):
         def tick(p):
             self.after(0, lambda: self.prog.set(p / 100))
             self.after(0, lambda: self.prog_txt.configure(text=f"{p:.1f}%"))
@@ -1400,7 +1861,8 @@ class DownloadTab(ctk.CTkFrame):
         res = self.engine.download(
             self.current_url, format_id=fmt,
             progress_callback=tick, download_path=dl_path,
-            should_cancel=self._cancel_evt.is_set, subs=subs
+            should_cancel=self._cancel_evt.is_set, subs=subs,
+            keep_srt=keep_srt
         )
         self.after(0, lambda: self._on_dl(res, label, dl_path))
 
@@ -1427,7 +1889,8 @@ class DownloadTab(ctk.CTkFrame):
         # Same completion card as the original: Play / Open Folder / Close
         self.app._show_done_popup(title, filepath, label)
 
-    def _run_playlist(self, fmt, label, only=None, subs=None):
+    def _run_playlist(self, fmt, label, only=None, subs=None,
+                      keep_srt=True):
         """Download every entry in the playlist, one video at a time."""
         def item(i, total, title):
             short = title if len(title) <= 60 else title[:59] + "\u2026"
@@ -1443,7 +1906,8 @@ class DownloadTab(ctk.CTkFrame):
         res = self.engine.download_playlist(
             self.current_url, format_id=fmt,
             on_item=item, progress_callback=tick, download_path=dl_path,
-            only=only, should_cancel=self._cancel_evt.is_set, subs=subs
+            only=only, should_cancel=self._cancel_evt.is_set, subs=subs,
+            keep_srt=keep_srt
         )
         self.after(0, lambda: self._on_playlist_dl(res, label, dl_path))
 
@@ -1746,9 +2210,19 @@ class App(ctk.CTk):
         overlay = ctk.CTkFrame(self, fg_color=Theme.bg, corner_radius=0, border_width=0)
         overlay.place(x=0, y=0, relwidth=1, relheight=1)
         overlay.lift()
+        # Geometry pass before building: builders size their card to the
+        # window (the folder picker clamps its list), and a builder that runs
+        # first would see a 1x1 overlay and guess wrong.
+        overlay.update_idletasks()
         card = build_fn(overlay)
         card.place(relx=0.5, rely=0.5, anchor="center")
         overlay.update()
+        # A card bigger than the window would be centred half off-screen
+        # (small window, tiling WM): pin it to the top-left corner instead so
+        # its footer buttons stay reachable.
+        if (card.winfo_reqwidth() > overlay.winfo_width()
+                or card.winfo_reqheight() > overlay.winfo_height()):
+            card.place_configure(relx=0, rely=0, anchor="nw")
         # Click on the empty backdrop (not the card) dismisses the overlay
         overlay.bind("<Button-1>",
                      lambda e: self._close_overlay() if e.widget == overlay else None)
@@ -1942,6 +2416,7 @@ class App(ctk.CTk):
         """Apply a new download folder app-wide: persist it and refresh labels."""
         self.download_folder = path
         _save_download_folder(path)
+        _remember_folder(path)  # feeds the picker's "Recent" row
         for tab in self._tabs:
             tab._set_folder_label(path)
 

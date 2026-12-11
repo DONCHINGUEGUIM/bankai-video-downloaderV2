@@ -19,10 +19,16 @@ YouTube downloader with a modern GUI and multi-tab support. Works on Windows, Li
   each video's size and a running total for your selection
 - **Cancel** — stop a running download at any time, mid-transfer included;
   finished videos stay on disk
-- **Subtitles** — pick a caption language (or "All available") and it is
-  embedded in the video as a soft track, with the `.srt` kept next to it;
-  MP3 downloads keep the `.srt` on its own
-- **Choose save folder** — "SAVE TO" row with a Browse… picker, shared across all tabs and remembered between launches
+- **Subtitles** — tick as many caption languages as you want in one picker and
+  they are embedded together as soft tracks; keep the `.srt` files next to the
+  video or let them be deleted after embedding. On a playlist, "All available"
+  takes whatever each video offers; MP3 always keeps the `.srt` (there is no
+  video stream to embed into)
+- **Choose save folder** — "SAVE TO" row opens a themed folder picker (same
+  glass card as the rest of the app, not the grey native dialog) with
+  quick-access places, the folders you used before, a path bar you can paste
+  into, and a browsable list; shared across all tabs and remembered between
+  launches
 - Download YouTube videos in multiple qualities
 - Extract audio as MP3
 - Thumbnail preview
@@ -143,8 +149,10 @@ Output: `dist/BanKaiDownloader`
 4. Paste a YouTube link in any tab
 5. Click **ANALYZE**
 6. Select quality
-7. Click **Download**
-8. Add more tabs for simultaneous downloads
+7. (Optional) Click the **Subtitles** button, tick the languages you want and
+   decide whether the `.srt` files stay on disk, then **Apply**
+8. Click **Download**
+9. Add more tabs for simultaneous downloads
 
 History and settings live in `~/.config/bankai_downloader/` (Linux),
 `%LOCALAPPDATA%\BanKaiDownloader\` (Windows), or
@@ -161,9 +169,11 @@ folder, so reinstalls never lose your history.
 | yt-dlp | YouTube downloading (Python library) |
 | pyinstaller | Building standalone executable (build only) |
 
-## ffmpeg
+## ffmpeg and deno
 
-- **Windows**: `ffmpeg.exe` (139MB) bundled inside the .exe — no install needed
+- **Windows**: `ffmpeg.exe` and `deno.exe` bundled inside the .exe — no install
+  needed. deno is the JavaScript runtime yt-dlp uses to solve YouTube's
+  signature challenge, so the build also works on a machine without Node.
 - **Linux (Debian/Ubuntu)**: `sudo apt install ffmpeg`
 - **macOS**: `brew install ffmpeg`
 
@@ -179,6 +189,8 @@ ffmpeg -version
 | `app.py` | Main GUI with tab support |
 | `downloader_engine.py` | yt-dlp wrapper (Python library) |
 | `download_tracker.py` | Download history |
+| `tests/test_engine.py` | Offline engine tests (run with the project venv) |
+| `tests/test_ui.py` | Subtitle-picker UI tests (opens a withdrawn window) |
 | `requirements.txt` | Python dependencies |
 | `ffmpeg.exe` | Audio conversion (Windows) |
 | `run.sh` | Launcher script (Linux/macOS) |

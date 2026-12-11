@@ -86,11 +86,13 @@ check("missing title numbered", payload["entries"][1]["title"] == "Video 2")
 # ─── Sequential playlist download ────────────────────────────────
 print("\n=== playlist download ===")
 seen = []
+keep_seen = []
 
 
 def fake_dl(url, format_id=None, progress_callback=None, download_path=None,
-            should_cancel=None, subs=None):
+            should_cancel=None, subs=None, keep_srt=True):
     seen.append((url, subs))
+    keep_seen.append(keep_srt)
     if url.endswith("bbb"):
         return {"error": "boom"}
     return {"status": "ok", "title": url}
@@ -98,12 +100,13 @@ def fake_dl(url, format_id=None, progress_callback=None, download_path=None,
 
 eng.download = fake_dl
 res = eng.download_playlist("https://www.youtube.com/playlist?list=PLx",
-                            subs=["en"])
+                            subs=["en"], keep_srt=False)
 check("downloaded 2", len(res["downloaded"]) == 2, res)
 check("failed 1", len(res["failed"]) == 1, res)
 check("sequential order",
       [u.rsplit("=", 1)[-1] for u, _ in seen] == ["aaa", "bbb", "ccc"], seen)
 check("subs forwarded", all(s == ["en"] for _, s in seen), seen)
+check("keep_srt forwarded", all(k is False for k in keep_seen), keep_seen)
 
 seen.clear()
 eng.download_playlist("https://www.youtube.com/playlist?list=PLx", only={2})
@@ -131,6 +134,49 @@ os.remove(fake_deno)
 check("no deno → node only", "deno" not in de._js_runtime_opts()["js_runtimes"])
 del sys.frozen
 del sys._MEIPASS
+
+# ─── Download speed: HLS first + parallel segments ───────────────
+print("\n=== speed ===")
+SEL = "bestvideo[height<=720]+bestaudio/best[height<=720]"
+check("hls rendition preferred",
+      de._hls_first(SEL).startswith(
+          "bestvideo[protocol^=m3u8][height<=720]+bestaudio[protocol^=m3u8]/"),
+      de._hls_first(SEL))
+check("original fallbacks preserved",
+      de._hls_first(SEL).endswith("/" + SEL), de._hls_first(SEL))
+check("audio-only prefers hls",
+      de._hls_first("bestaudio/best") == "bestaudio[protocol^=m3u8]/bestaudio/best",
+      de._hls_first("bestaudio/best"))
+check("bare format id untouched", de._hls_first("137") == "137")
+
+# Two streams (video, then audio) each report 0-100%: the bar must not fall
+# back to 0 when the audio transfer starts.
+pcts = []
+opts_seen = {}
+
+
+def grab(opts, url, download=False):
+    opts_seen.clear()
+    opts_seen.update(opts)
+    return None
+
+
+de._ydl_run = grab
+# The playlist section above replaced eng.download with a stub — bind the
+# real method back for this check.
+eng.download = de.DownloaderEngine.download.__get__(eng, de.DownloaderEngine)
+eng.download("https://x/1", format_id=SEL, progress_callback=pcts.append,
+             download_path=tmp)
+hook = opts_seen["progress_hooks"][0]
+hook({"status": "downloading", "total_bytes": 1000, "downloaded_bytes": 980})
+hook({"status": "finished"})
+hook({"status": "downloading", "total_bytes": 100, "downloaded_bytes": 33})
+hook({"status": "downloading", "total_bytes": 100, "downloaded_bytes": 100})
+check("bar never goes backwards",
+      pcts == sorted(pcts) and pcts[-1] == 100.0, pcts)
+check("already rewritten is not doubled",
+      de._hls_first("bestvideo[protocol^=m3u8]+bestaudio")
+      == "bestvideo[protocol^=m3u8]+bestaudio")
 
 # ─── Subtitle options ────────────────────────────────────────────
 print("\n=== subtitle options ===")
@@ -163,10 +209,39 @@ eng.download("https://x/1", format_id="audio_only", subs=["en"],
 keys = [pp["key"] for pp in captured.get("postprocessors", [])]
 check("mp3 skips embedding", "FFmpegEmbedSubtitle" not in keys, keys)
 
-eng.download("https://x/1", format_id="720", download_path=tmp)
+eng.download("https://x/1", format_id="720", subs=["en", "fr"],
+             keep_srt=False, download_path=tmp)
+check("several languages at once",
+      captured.get("subtitleslangs") == ["en", "fr"],
+      captured.get("subtitleslangs"))
+check("keep_srt=False lets yt-dlp delete the .srt",
+      "already_have_subtitle" not in captured["postprocessors"][-1],
+      captured["postprocessors"][-1])
+
+eng.download("https://x/1", format_id="720", subs=["en"],
+             keep_srt=True, download_path=tmp)
+check("keep_srt=True keeps the .srt",
+      captured["postprocessors"][-1].get("already_have_subtitle") is True,
+      captured["postprocessors"][-1])
+
+eng.download("https://x/1", format_id="audio_only", subs=["en"],
+             keep_srt=False, download_path=tmp)
+check("mp3 never embeds regardless of keep_srt",
+      "FFmpegEmbedSubtitle" not in
+      [pp["key"] for pp in captured.get("postprocessors", [])])
+
+# The GUI always hands over a full selector (see _format_for), never a bare
+# height — a bare "720" is a format *id* to yt-dlp and stays untouched.
+eng.download("https://x/1", format_id=SEL, download_path=tmp)
 check("no subs → no subtitle opts",
       not any("sub" in key for key in captured),
       [key for key in captured if "sub" in key])
+check("segments fetched in parallel",
+      captured.get("concurrent_fragment_downloads") == de.CONCURRENT_FRAGMENTS,
+      captured.get("concurrent_fragment_downloads"))
+check("download format prefers hls",
+      str(captured.get("format", "")).startswith("bestvideo[protocol^=m3u8]"),
+      captured.get("format"))
 
 # 'all' must be resolved, never handed to yt-dlp as-is
 probe = {
