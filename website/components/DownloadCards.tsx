@@ -88,6 +88,7 @@ export default function DownloadCards() {
 
   const windows = site.downloads.windows;
   const linux = site.downloads.linux;
+  const android = site.downloads.android;
 
   return (
     <div className="dl-grid">
@@ -152,22 +153,33 @@ export default function DownloadCards() {
       </div>
 
       {/* ── Android ── */}
-      <div className="dl-card" onMouseMove={track}>
+      <div
+        className={`dl-card ${os === "android" ? "is-primary" : ""}`}
+        onMouseMove={track}
+      >
         <div className="dl-top">
           <div className="dl-icon"><AndroidIcon /></div>
           <div>
             <div className="dl-name">Android</div>
-            <div className="dl-meta">Phone &amp; tablet · in development</div>
+            <div className="dl-meta">{android.meta}</div>
           </div>
-          <span className="dl-badge soon">Soon</span>
+          {os === "android" ? (
+            <span className="dl-badge">Yours</span>
+          ) : (
+            <span className="dl-badge">APK</span>
+          )}
         </div>
-        <div className="dl-file">banKai-android.apk · not published</div>
+        <div className="dl-file">{android.file}</div>
         <p className="dl-note">
-          The download engine is Python; the mobile port is being rebuilt for
-          Android. Watch the repository to hear about the first build.
+          Paste a link, pick up to 4K and let it download in the background.
+          Signed build, installs directly — Android warns once about apps from
+          outside the Play Store.
         </p>
-        <a className="btn btn-ghost" href={`${site.repo}/releases`}>
-          Follow releases
+        <a
+          className={`btn ${os === "android" ? "btn-primary" : ""}`}
+          href={android.url}
+        >
+          <Arrow /> Download {android.size}
         </a>
       </div>
     </div>

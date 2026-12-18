@@ -96,8 +96,8 @@ const faq = [
     a: "No. The Windows build bundles ffmpeg and deno, so subtitle embedding, merging and YouTube's signature challenge all work on a bare machine. On Linux, install ffmpeg and python3-tk.",
   },
   {
-    q: "Why is there no Android build yet?",
-    a: "The engine is Python and the UI is desktop-first. A mobile port means a different downloader backend, so it is a separate project rather than a quick rebuild.",
+    q: "Is there a phone app?",
+    a: "Yes — a native Android 10+ app (Kotlin + Jetpack Compose) in the same dark cyan/pink theme: paste a link, pick up to 4K, download with a foreground service and keep a local history. It is a direct 5 MB signed APK; because it does not come from the Play Store, Android shows the usual 'unknown app' prompt on first install.",
   },
 ];
 
@@ -163,7 +163,7 @@ export default function Home() {
               </div>
 
               <div className="hero-note">
-                <span><i className="tick">✓</i> Windows · Linux</span>
+                <span><i className="tick">✓</i> Windows · Linux · Android</span>
                 <span><i className="tick">✓</i> ffmpeg + deno bundled</span>
                 <span><i className="tick">✓</i> no ads, no accounts</span>
               </div>
@@ -228,9 +228,9 @@ export default function Home() {
                 <span className="eyebrow">Get the app</span>
                 <h2>One download, nothing else to install</h2>
                 <p>
-                  Pick your platform. Every build is produced by CI from the
-                  tagged source, and both bundled binaries are checked before
-                  the release is published.
+                  Pick your platform. Desktop builds are produced by CI from
+                  the tagged source; Android is the release-signed APK from
+                  the same codebase.
                 </p>
               </div>
             </Reveal>
@@ -245,7 +245,8 @@ export default function Home() {
                 <a href={site.releases} style={{ color: "var(--cyan)" }}>
                   releases page
                 </a>
-                . Android is not published yet.
+                . Android is a direct 5 MB APK, updated alongside the desktop
+                builds.
               </p>
             </Reveal>
           </div>

@@ -32,7 +32,10 @@ export const site = {
   version: "v2.0",
   author: "Herun",
   year: 2026,
-  // Assets attached to the newest release by the Windows / Linux CI jobs.
+  // Assets attached to the newest release. The Windows and Linux files are
+  // produced by the CI jobs in build-windows.yml; the Android APK is the
+  // release-signed build from the private bankai-android-downloader repo,
+  // uploaded by hand under this fixed name.
   downloads: {
     windows: {
       file: "BanKaiDownloader-windows-x64.zip",
@@ -45,6 +48,12 @@ export const site = {
       url: `${LATEST}/download/BanKaiDownloader-linux-x64.tar.gz`,
       size: "~135 MB",
       meta: "Linux · x86_64 · glibc",
+    },
+    android: {
+      file: "BanKaiDownloader-android.apk",
+      url: `${LATEST}/download/BanKaiDownloader-android.apk`,
+      size: "5 MB",
+      meta: "Android 10+ · universal",
     },
   },
 } as const;

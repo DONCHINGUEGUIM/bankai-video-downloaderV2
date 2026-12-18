@@ -71,7 +71,13 @@ https://github.com/DONCHINGUEGUIM/bankai-video-downloaderV2/releases/latest/down
 | Platform | Expected asset |
 | --- | --- |
 | Windows | `BanKaiDownloader-windows-x64.zip` (built by CI) |
-| Linux | `BanKaiDownloader-linux-x64.tar.gz` |
+| Linux | `BanKaiDownloader-linux-x64.tar.gz` (built by CI) |
+| Android | `BanKaiDownloader-android.apk` (release-signed build from the private `bankai-android-downloader` repo, attached by hand) |
 
-Android has no build — the card is deliberately labelled *coming soon* rather
-than linking somewhere that does not exist.
+Android is a direct APK: keep the filename fixed so the `/releases/latest/`
+URL never needs changing. To publish a new build:
+
+```bash
+cp app/build/outputs/apk/release/app-release.apk /tmp/BanKaiDownloader-android.apk
+gh release upload <tag> /tmp/BanKaiDownloader-android.apk --clobber
+```
