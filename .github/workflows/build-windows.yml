@@ -118,14 +118,14 @@ jobs:
       - name: Install Python dependencies
         run: pip install -r requirements.txt
 
-      # Static GPL build, same license arrangement as the Windows ffmpeg.exe:
-      # a plain shared binary would drag the user's distro version into the
-      # tarball and often is missing or too old for the mp3/aac encoders.
+      # Static GPL build from BtbN (same source as the Windows ffmpeg.exe in
+      # the exe job above): a single self-contained binary, so the tarball
+      # does not depend on the user's distro carrying a new-enough ffmpeg.
       - name: Download static ffmpeg
         run: |
-          curl -fsSL https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz -o ffmpeg.tar.xz
+          curl -fsSL https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz -o ffmpeg.tar.xz
           tar -xf ffmpeg.tar.xz
-          cp ffmpeg-*-amd64-static/ffmpeg ./ffmpeg
+          cp ffmpeg-master-latest-linux64-gpl/bin/ffmpeg ./ffmpeg
           chmod +x ./ffmpeg
           ./ffmpeg -version | head -1
 
