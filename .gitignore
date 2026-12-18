@@ -20,3 +20,9 @@ Downloads/
 # CI artifacts pulled down with `gh run download` — big zips, never commit
 dist-download/
 *.zip
+
+# Next.js site build output (website/ is committed, only sources)
+website/node_modules/
+website/.next/
+website/out/
+website/next-env.d.ts

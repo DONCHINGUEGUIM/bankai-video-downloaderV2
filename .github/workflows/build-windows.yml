@@ -1,4 +1,6 @@
-# Builds the Windows onedir package (BanKaiDownloader-windows-x64.zip).
+# Builds the desktop packages:
+#   BanKaiDownloader-windows-x64.zip    (job: exe,   windows-latest)
+#   BanKaiDownloader-linux-x64.tar.gz   (job: linux, ubuntu-latest)
 #
 # Why the steps look the way they do:
 # - ffmpeg.exe is downloaded here because the 139MB binary exceeds
@@ -7,7 +9,7 @@
 #   Windows expects an .ico file.
 # - --onedir (not --onefile): faster startup, fewer antivirus false
 #   positives; the folder is zipped for distribution.
-name: build-windows
+name: build
 
 on:
   push:
@@ -89,3 +91,73 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: BanKaiDownloader-windows-x64.zip
+
+  linux:
+    runs-on: ubuntu-latest # x86_64, glibc — matches the site's "Linux · x86_64"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      # python3-tk provides the libtk/libX11 shared objects that PyInstaller
+      # must collect for a frozen tkinter build; the setup-python interpreter
+      # links against the system copies.
+      - name: Install system libraries for tkinter
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-tk tk8.6
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      # Static GPL build, same license arrangement as the Windows ffmpeg.exe:
+      # a plain shared binary would drag the user's distro version into the
+      # tarball and often is missing or too old for the mp3/aac encoders.
+      - name: Download static ffmpeg
+        run: |
+          curl -fsSL https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz -o ffmpeg.tar.xz
+          tar -xf ffmpeg.tar.xz
+          cp ffmpeg-*-amd64-static/ffmpeg ./ffmpeg
+          chmod +x ./ffmpeg
+          ./ffmpeg -version | head -1
+
+      # deno lets yt-dlp solve YouTube's signature challenge on machines with
+      # no Node installed — without it videos fail with "The page needs to be
+      # reloaded." Bundled exactly like the Windows build does.
+      - name: Download deno (JS runtime for YouTube challenges)
+        run: |
+          curl -fsSL https://github.com/denoland/deno/releases/latest/download/deno-x86_64-unknown-linux-gnu.zip -o deno.zip
+          unzip -o deno.zip -d deno-bin
+          cp deno-bin/deno ./deno
+          chmod +x ./deno
+          ./deno --version | head -1
+
+      # --onedir: faster start and one folder to tar. app.py looks for
+      # ffmpeg/deno/icon.png next to __file__, which is inside _internal/.
+      - name: Build with PyInstaller (onedir)
+        run: |
+          pyinstaller --onedir --windowed --name "BanKaiDownloader" \
+            --add-binary "ffmpeg:." --add-binary "deno:." --add-data "icon.png:." \
+            app.py
+
+      - name: Package tarball
+        run: |
+          mv dist/BanKaiDownloader BanKaiDownloader
+          tar -czf BanKaiDownloader-linux-x64.tar.gz BanKaiDownloader
+          ls -lh BanKaiDownloader-linux-x64.tar.gz
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BanKaiDownloader-linux-x64
+          path: BanKaiDownloader-linux-x64.tar.gz
+          if-no-files-found: error
+
+      - name: Attach to release (tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: BanKaiDownloader-linux-x64.tar.gz
