@@ -37,8 +37,10 @@ the app-window mock in the hero is pure CSS, and every icon is inline SVG.
 ## Deploying
 
 The site is published to **Cloudflare Pages** as `bankai-downloader.pages.dev`
-by `.github/workflows/deploy-site.yml`: every push that touches `website/`
-builds and uploads `out/`. Two repository secrets are needed — see the header
+(and the custom domain **`ytbankai.kost7.store`**, DNS in the same Cloudflare
+account: CNAME `ytbankai` → `bankai-downloader.pages.dev`, proxied).
+`.github/workflows/deploy-site.yml` builds and uploads `out/` on every push
+that touches `website/`. Two repository secrets are needed — see the header
 of that workflow.
 
 First-time manual deploy, no CI involved:
